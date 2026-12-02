@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "supportedRunners": [
+    "antigravity-main",
+    "antigravity-subagent",
+    "codex-mcp",
+    "codex-cli",
+    "claude-cli"
+  ],
+  "roles": {
+    "orchestrator": {
+      "runner": "antigravity-main",
+      "mode": "read-write",
+      "description": "总控编排、拆解 TASKS.md、运行构建与测试、管理 git commit 与最终交付"
+    },
+    "executor": {
+      "runner": "codex-cli",
+      "model": "gpt-6.2-sol",
+      "fallbackModel": "gpt-6.1-terra",
+      "reasoningEffort": "medium",
+      "sandbox": "workspace-write",
+      "reuseThreadPerTask": true,
+      "description": "唯一代码编写角色，按单条任务实现功能与单元测试"
+    },
+    "reviewer": {
+      "runner": "codex-cli",
+      "model": "gpt-6.2-astra",
+      "fallbackModel": "gpt-6.1-terra",
+      "reasoningEffort": "high",
+      "sandbox": "read-only",
+      "ephemeral": true,
+      "maxRounds": 5,
+      "blockingSeverities": ["P0", "P1"],
+      "nonBlockingSeverities": ["P2"],
+      "description": "严格只读审查员，按 Blocker/Non-blocking 分级审查 git diff"
+    },
+    "advisor": {
+      "runner": "antigravity-subagent",
+      "subagentType": "research",
+      "model": "inherit",
+      "mode": "read-only",
+      "checkpoints": [
+        "after-plan",
+        "review-reject-2",
+        "debug-stuck-2",
+        "final-audit"
+      ],
+      "description": "严格只读顾问，仅在 4 个固定节点提供架构与根因判断"
+    }
+  }
+}

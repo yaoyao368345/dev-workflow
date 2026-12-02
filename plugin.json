@@ -1,0 +1,12 @@
+{
+  "name": "dev-workflow",
+  "displayName": "Multi-Model Dev Workflow",
+  "version": "1.0.0",
+  "description": "General-purpose multi-model, multi-role software development workflow with configurable role-to-model routing, spec bootstrapping, serial task execution, graded review, and 4-checkpoint advisor guidance.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "用 spec-bootstrap 帮我起草并交叉评审当前项目的 PRD.md 和 TechStack.md",
+    "用 dev-loop 工作流实现当前项目的 PRD.md",
+    "检查或修改当前项目的角色模型配置 roles.json"
+  ]
+}
