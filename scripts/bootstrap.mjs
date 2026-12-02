@@ -31,7 +31,7 @@ function readJsonFile(filePath, label) {
   }
 }
 
-function mergeRolesConfig(baseConfig, overrideConfig) {
+export function mergeRolesConfig(baseConfig, overrideConfig) {
   const merged = {
     version: overrideConfig.version ?? baseConfig.version,
     supportedRunners: Array.isArray(overrideConfig.supportedRunners)
@@ -54,7 +54,7 @@ function mergeRolesConfig(baseConfig, overrideConfig) {
   return merged;
 }
 
-function validateRolesConfig(config) {
+export function validateRolesConfig(config) {
   const errors = [];
   if (!config || typeof config !== "object") {
     return ["Role configuration must be a JSON object."];
@@ -93,18 +93,21 @@ function validateRolesConfig(config) {
   return errors;
 }
 
-function runCmdCheck(cmd, args) {
+function runCmdCheck(cmd, args, opts = {}) {
   const res = spawnSync(cmd, args, {
     encoding: "utf8",
     shell: process.platform === "win32",
-    timeout: 15000,
+    timeout: opts.timeout ?? 15000,
+    cwd: opts.cwd,
   });
   const ok = !res.error && res.status === 0;
-  const output = `${res.stdout ?? ""}${res.stderr ?? ""}`.trim().split(/\r?\n/)[0] ?? "";
+  const fullOutput = `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim();
+  const firstLine = fullOutput.split(/\r?\n/).find((line) => line.trim() !== "") ?? "";
   return {
     available: ok,
-    version: ok ? output : null,
-    error: ok ? null : res.error?.message || output || `exit ${res.status}`,
+    version: ok ? firstLine : null,
+    output: fullOutput,
+    error: ok ? null : res.error?.message || fullOutput.slice(0, 400) || `exit ${res.status}`,
   };
 }
 
@@ -121,6 +124,63 @@ function copyIfNeeded(srcPath, destPath, force) {
   return "written";
 }
 
+function normalizePathForCompare(rawPath) {
+  let cleaned = String(rawPath ?? "").trim();
+  if (cleaned.startsWith("\\\\?\\") || cleaned.startsWith("//?/")) {
+    cleaned = cleaned.slice(4);
+  }
+  let resolved = path.resolve(cleaned);
+  const root = path.parse(resolved).root;
+  while (resolved.length > root.length && (resolved.endsWith("\\") || resolved.endsWith("/"))) {
+    resolved = resolved.slice(0, -1);
+  }
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function findCodexProjectEntries(tomlText) {
+  const entries = [];
+  const lines = tomlText.split(/\r?\n/);
+  const headerRe = /^\s*\[projects\.(?:'((?:''|[^'])+)'|"((?:\\.|[^"])+)"|([^\]]+))\]\s*(?:#.*)?$/;
+
+  for (let i = 0; i < lines.length; i++) {
+    const match = lines[i].match(headerRe);
+    if (!match) continue;
+    let rawEntry;
+    if (match[1] !== undefined) {
+      rawEntry = match[1].replace(/''/g, "'");
+    } else if (match[2] !== undefined) {
+      rawEntry = match[2].replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+    } else {
+      rawEntry = (match[3] ?? "").trim();
+    }
+    entries.push({
+      line: i + 1,
+      raw: rawEntry,
+      normalized: normalizePathForCompare(rawEntry),
+    });
+  }
+  return entries;
+}
+
+function findDuplicateProjectEntries(tomlText) {
+  const byKey = new Map();
+  for (const entry of findCodexProjectEntries(tomlText)) {
+    const list = byKey.get(entry.normalized) ?? [];
+    list.push(entry);
+    byKey.set(entry.normalized, list);
+  }
+  const duplicates = [];
+  for (const [normalized, list] of byKey.entries()) {
+    if (list.length > 1) {
+      duplicates.push({
+        path: normalized,
+        lines: list.map((e) => e.line),
+      });
+    }
+  }
+  return duplicates;
+}
+
 function ensureCodexTrusted(targetDir) {
   const codexDir = path.join(os.homedir(), ".codex");
   const configPath = path.join(codexDir, "config.toml");
@@ -128,31 +188,46 @@ function ensureCodexTrusted(targetDir) {
 
   const existing = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : "";
   const normalizedTarget = path.resolve(targetDir);
+  const compareTarget = normalizePathForCompare(normalizedTarget);
+
+  const matches = findCodexProjectEntries(existing).filter((e) => e.normalized === compareTarget);
+  if (matches.length > 1) {
+    return {
+      status: "duplicate-detected",
+      configPath,
+      lines: matches.map((m) => m.line),
+      warning: `Duplicate [projects.*] entries found for ${normalizedTarget} at lines ${matches.map((m) => m.line).join(", ")}. Remove duplicates in ${configPath}.`,
+    };
+  }
+  if (matches.length === 1) {
+    return { status: "already-trusted", configPath, line: matches[0].line };
+  }
+
   const escapedForToml = normalizedTarget.replace(/'/g, "''");
-  const headerRe = /^\s*\[projects\.(?:'([^']+)'|"([^"]+)")\]/gm;
-
-  let alreadyPresent = false;
-  for (const match of existing.matchAll(headerRe)) {
-    const rawEntry = (match[1] ?? match[2] ?? "").replace(/\\\\/g, "\\");
-    const resolvedEntry = path.resolve(rawEntry);
-    const same =
-      process.platform === "win32"
-        ? resolvedEntry.toLowerCase() === normalizedTarget.toLowerCase()
-        : resolvedEntry === normalizedTarget;
-    if (same) {
-      alreadyPresent = true;
-      break;
-    }
-  }
-
-  if (alreadyPresent) {
-    return { status: "already-trusted", configPath };
-  }
-
   const block = `\n[projects.'${escapedForToml}']\ntrust_level = "trusted"\n`;
   const sep = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
-  fs.writeFileSync(configPath, `${existing}${sep}${block}`, { encoding: "utf8" });
+  const nextContent = `${existing}${sep}${block}`;
+  fs.writeFileSync(configPath, nextContent, { encoding: "utf8" });
+
+  // Validate config.toml using `codex features list` when codex is installed; roll back if invalid.
+  const verify = runCmdCheck("codex", ["features", "list"]);
+  if (!verify.available && /config\.toml/i.test(verify.output || verify.error || "")) {
+    fs.writeFileSync(configPath, existing, { encoding: "utf8" });
+    failFatal(`Updating ${configPath} caused a Codex config.toml error (rolled back): ${verify.error}`);
+  }
   return { status: "added", configPath };
+}
+
+function hasPlaywrightDependency(targetDir) {
+  const pkgPath = path.join(targetDir, "package.json");
+  if (!fs.existsSync(pkgPath)) return false;
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+    const deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+    return Boolean(deps["@playwright/test"] || deps["playwright"] || deps["playwright-core"]);
+  } catch {
+    return false;
+  }
 }
 
 function main() {
@@ -259,14 +334,41 @@ function main() {
       const usedRunners = new Set(Object.values(effectiveConfig.roles).map((r) => r.runner));
       if (usedRunners.has("codex-cli") || usedRunners.has("codex-mcp")) {
         const codexCheck = runCmdCheck("codex", ["--version"]);
-        runnerChecks.codex = codexCheck;
+        runnerChecks.codex = {
+          available: codexCheck.available,
+          version: codexCheck.version,
+          error: codexCheck.error,
+        };
         if (!codexCheck.available) {
           errors.push(`Configured runner requires \`codex\` CLI, which failed: ${codexCheck.error}`);
+        } else {
+          // `codex --version` skips config.toml parsing; `codex features list` catches syntax/duplicate keys.
+          const codexConfigCheck = runCmdCheck("codex", ["features", "list"]);
+          runnerChecks.codexConfig = {
+            available: codexConfigCheck.available,
+            error: codexConfigCheck.error,
+          };
+          if (!codexConfigCheck.available) {
+            errors.push(`Codex config validation (\`codex features list\`) failed: ${codexConfigCheck.error}`);
+          }
+          const codexTomlPath = path.join(os.homedir(), ".codex", "config.toml");
+          if (fs.existsSync(codexTomlPath)) {
+            const dups = findDuplicateProjectEntries(fs.readFileSync(codexTomlPath, "utf8"));
+            if (dups.length > 0) {
+              errors.push(
+                `Duplicate [projects.*] entries detected in ${codexTomlPath}: ${dups.map((d) => `${d.path} (lines ${d.lines.join(",")})`).join("; ")}`
+              );
+            }
+          }
         }
       }
       if (usedRunners.has("claude-cli")) {
         const claudeCheck = runCmdCheck("claude", ["--version"]);
-        runnerChecks.claude = claudeCheck;
+        runnerChecks.claude = {
+          available: claudeCheck.available,
+          version: claudeCheck.version,
+          error: claudeCheck.error,
+        };
         if (!claudeCheck.available) {
           errors.push(`Configured runner requires \`claude\` CLI, which failed: ${claudeCheck.error}`);
         }
@@ -286,12 +388,29 @@ function main() {
     if (!workspaceFiles.techStack) warnings.push("Missing TechStack.md (run spec-bootstrap or --copy-templates).");
     if (!workspaceFiles.agents) warnings.push("Missing AGENTS.md (run --copy-templates).");
 
+    if (workspaceFiles.design || hasPlaywrightDependency(targetDir)) {
+      const pwCheck = runCmdCheck("npx", ["--no-install", "playwright", "--version"], { cwd: targetDir });
+      runnerChecks.playwright = {
+        available: pwCheck.available,
+        version: pwCheck.version,
+        error: pwCheck.error,
+      };
+      if (!pwCheck.available) {
+        warnings.push(
+          "UI project detected (DESIGN.md or Playwright dep) but local `playwright` CLI is not installed yet. Run `npm install` and on headless Linux ensure Chromium system deps (`npx playwright install --with-deps chromium`)."
+        );
+      }
+    }
+
     const report = {
       ok: errors.length === 0,
       pluginRoot: PLUGIN_ROOT,
       targetDir,
       actions,
-      tools: { git: gitCheck, ...runnerChecks },
+      tools: {
+        git: { available: gitCheck.available, version: gitCheck.version, error: gitCheck.error },
+        ...runnerChecks,
+      },
       workspace: workspaceFiles,
       effectiveRoles: effectiveConfig?.roles ?? null,
       warnings,
@@ -305,4 +424,6 @@ function main() {
   console.log(JSON.stringify({ ok: true, targetDir, actions }, null, 2));
 }
 
-main();
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename)) {
+  main();
+}

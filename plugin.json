@@ -1,7 +1,7 @@
 {
   "name": "dev-workflow",
   "displayName": "Multi-Model Dev Workflow",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "General-purpose multi-model, multi-role software development workflow with configurable role-to-model routing, spec bootstrapping, serial task execution, graded review, and 4-checkpoint advisor guidance.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
